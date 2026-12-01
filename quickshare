@@ -1,35 +1,95 @@
 #!/usr/bin/env bash
 # On-demand QuickShare launcher. It bootstraps local dependencies but installs no service.
+#
+# Launcher options (put them before QuickShare's own options):
+#   --terminal        For desktop keyboard shortcuts. Shows the session that is already
+#                     running, or starts QuickShare in a new terminal window. Pressing the
+#                     shortcut again never starts a second copy.
+#   --pause-on-error  Keep the terminal window open when QuickShare stops with an error.
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$script_dir"
 
+terminal_mode=false
+pause_on_error=false
+while (($#)); do
+  case "$1" in
+    --terminal) terminal_mode=true ;;
+    --pause-on-error) pause_on_error=true ;;
+    *) break ;;
+  esac
+  shift
+done
+
+venv_python="$script_dir/.venv/bin/python"
+dependency_marker="$script_dir/.venv/quickshare-dependencies-installed"
+
+fail() {
+  echo "$1" >&2
+  if $pause_on_error; then
+    read -rp "Press Enter to close this window. " _ || true
+  fi
+  exit 1
+}
+
+if $terminal_mode; then
+  # QuickShare keeps its single-session lock in this per-user folder.
+  data_dir="$HOME/.config/quickshare"
+  mkdir -p "$data_dir"
+  chmod 700 "$data_dir"
+  # Serialize shortcut presses: a second press waits here until the first launch is done.
+  exec 9>"$data_dir/launch.lock"
+  flock -w 30 9 || true
+  if [[ -x $venv_python && -f $dependency_marker ]] &&
+    "$venv_python" "$script_dir/quickshare.py" --show-running "$@" >/dev/null 2>&1 9>&-; then
+    exit 0 # the running session showed its laptop page
+  fi
+  session=("$script_dir/quickshare" --pause-on-error "$@")
+  if command -v gnome-terminal >/dev/null 2>&1; then
+    gnome-terminal --title=QuickShare -- "${session[@]}" 9>&-
+  elif command -v x-terminal-emulator >/dev/null 2>&1; then
+    x-terminal-emulator -e "${session[@]}" >/dev/null 2>&1 9>&- &
+  else
+    echo "No terminal found. Install gnome-terminal or run ./quickshare from a terminal." >&2
+    exit 1
+  fi
+  # Hold the launch lock until the new session owns QuickShare's instance lock (up to 30 s).
+  for _ in $(seq 150); do
+    flock -n "$data_dir/instance.lock" true 2>/dev/null || break
+    sleep 0.2
+  done
+  exit 0
+fi
+
 python_cmd="${PYTHON:-python3}"
 if ! command -v "$python_cmd" >/dev/null 2>&1; then
-  echo "Python 3.10 or newer is required. Install python3 and python3-venv, then retry." >&2
-  exit 1
+  fail "Python 3.10 or newer is required. Install python3 and python3-venv, then retry."
 fi
 
 if ! "$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-  echo "QuickShare requires Python 3.10 or newer." >&2
-  exit 1
+  fail "QuickShare requires Python 3.10 or newer."
 fi
 
-venv_python="$script_dir/.venv/bin/python"
 if [[ ! -x "$venv_python" ]]; then
   if ! "$python_cmd" -m venv "$script_dir/.venv"; then
-    echo "Could not create .venv. On Ubuntu, install it with: sudo apt install python3-venv" >&2
-    exit 1
+    fail "Could not create .venv. On Ubuntu, install it with: sudo apt install python3-venv"
   fi
 fi
 
-dependency_marker="$script_dir/.venv/quickshare-dependencies-installed"
 if [[ ! -f "$dependency_marker" ]]; then
   if ! "$venv_python" -m pip install -r "$script_dir/requirements.txt"; then
-    echo "QuickShare dependency installation failed. Check your internet connection and retry." >&2
-    exit 1
+    fail "QuickShare dependency installation failed. Check your internet connection and retry."
   fi
   : > "$dependency_marker"
 fi
 
-exec "$venv_python" "$script_dir/quickshare.py" "$@"
+if ! $pause_on_error; then
+  exec "$venv_python" "$script_dir/quickshare.py" "$@"
+fi
+status=0
+"$venv_python" "$script_dir/quickshare.py" "$@" || status=$?
+if ((status != 0)); then
+  echo
+  read -rp "QuickShare stopped with an error (exit status $status). Press Enter to close this window. " _ || true
+fi
+exit "$status"
