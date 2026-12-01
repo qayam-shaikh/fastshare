@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import cgi
 import ctypes
 import errno
 import hashlib
@@ -17,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -25,22 +25,39 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import warnings
 import webbrowser
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from email.message import Message
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
+with warnings.catch_warnings():
+    # cgi is deprecated in Python 3.11-3.12; on 3.13+ the legacy-cgi package provides it.
+    warnings.simplefilter("ignore", DeprecationWarning)
+    import cgi
+
 import qrcode
 
 MIB = 1024 * 1024
 MAX_CLIPBOARD_CHARS = 2000
+DEVICE_COOKIE = "quickshare_device"
+PIN_COOKIE = "quickshare_pin"
+DEVICE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32}")
+# A repeated launch within this many seconds (for example a double-pressed
+# keyboard shortcut) does not open another laptop browser tab.
+BROWSER_REOPEN_GRACE_SECONDS = 15.0
+# Exit status of `--show-running` when no session is running.
+EXIT_NOT_RUNNING = 3
 
 IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif", ".ico", ".jfif", ".tif", ".tiff"
@@ -112,12 +129,74 @@ def get_system_mdns_hostname() -> str:
     return f"{cleaned or 'laptop'}.local"
 
 
-def default_trusted_devices_path() -> Path:
+def default_app_data_dir() -> Path:
+    """Per-user folder for remembered phones and the single-session lock."""
     if sys.platform == "win32":
         appdata = os.environ.get("APPDATA")
         base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-        return base / "QuickShare" / "trusted_devices.json"
-    return Path.home() / ".config" / "quickshare" / "trusted_devices.json"
+        return base / "QuickShare"
+    return Path.home() / ".config" / "quickshare"
+
+
+def default_trusted_devices_path() -> Path:
+    return default_app_data_dir() / "trusted_devices.json"
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Atomically replace `path` with `text`, readable only by the current user."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(path.parent, 0o700)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(text)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        if os.name == "posix":
+            os.chmod(temporary_path, 0o600)
+        temporary_path.replace(path)
+    except OSError:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def request_cookie_values(headers: Message, name: str) -> list[str]:
+    """Return every value the browser sent for cookie `name`, in order.
+
+    http.cookies.SimpleCookie discards all cookies as soon as one of them is
+    malformed (for example a value containing a space or JSON). Browsers send
+    a hostname's cookies to every port, so a cookie left by another web app on
+    the laptop made a remembered phone look brand new. Only the named cookie
+    is parsed here.
+    """
+    values: list[str] = []
+    for header in headers.get_all("Cookie") or []:
+        for pair in header.split(";"):
+            key, separator, value = pair.partition("=")
+            if not separator or key.strip() != name:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            values.append(value)
+    return values
+
+
+def print_safely(message: str) -> None:
+    """Print a status line; the terminal window may already be closed (SIGHUP)."""
+    try:
+        print(message, flush=True)
+    except OSError:
+        pass
 
 
 def windows_remote_key_code(action: str) -> int | None:
@@ -387,11 +466,14 @@ class ShareState:
         self.storage_dir = work / "transfers"
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.save_inbox = getattr(args, "save_inbox", False)
-        self.inbox = (
-            Path(args.inbox).expanduser() / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        )
+        self.inbox_root = Path(args.inbox).expanduser()
+        self.inbox = self.inbox_root / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         if self.save_inbox:
             self.inbox.mkdir(parents=True, exist_ok=True)
+        # Secret a second launch must present to hand over to this session; empty
+        # until main() publishes the session in the single-instance lock folder.
+        self.control_token = ""
+        self.browser_opened_at: float | None = None
 
         self.items: list[TransferItem] = []
         self.scratchpad = ""
@@ -440,28 +522,66 @@ class ShareState:
             if self.screen == "home":
                 self.screen = "workspace"
 
+    def claim_browser_open(self) -> bool:
+        """Reserve opening the laptop page unless that happened moments ago."""
+        with self.lock:
+            now = time.monotonic()
+            if (
+                self.browser_opened_at is not None
+                and now - self.browser_opened_at < BROWSER_REOPEN_GRACE_SECONDS
+            ):
+                return False
+            self.browser_opened_at = now
+            return True
+
+    def _register_phone_device(
+        self, token: str, client_ip: str, user_agent: str
+    ) -> dict[str, object]:
+        """Track a browser token for this session; remembered phones start approved."""
+        device: dict[str, object] = {
+            "ip": client_ip,
+            "user_agent": user_agent[:200],
+            "requested_at": time.time(),
+            "approved": self._device_fingerprint(token) in self.trusted_devices,
+            "denied": False,
+        }
+        self.phone_devices[token] = device
+        return device
+
     def request_phone_approval(
         self, token: str | None, client_ip: str, user_agent: str, *, retry: bool = False
     ) -> tuple[str, bool]:
         with self.lock:
-            valid_token = bool(token and re.fullmatch(r"[A-Za-z0-9_-]{32}", token))
+            valid_token = bool(token and DEVICE_TOKEN_PATTERN.fullmatch(token))
             if not valid_token:
                 token = secrets.token_urlsafe(24)
             if token not in self.phone_devices:
-                trusted = self.trusted_devices.get(self._device_fingerprint(token))
-                self.phone_devices[token] = {
-                    "ip": client_ip,
-                    "user_agent": user_agent[:200],
-                    "requested_at": time.time(),
-                    "approved": trusted is not None,
-                    "denied": False,
-                }
+                self._register_phone_device(token, client_ip, user_agent)
                 return token, not valid_token
             device = self.phone_devices[token]
             if retry and device["denied"]:
                 device["denied"] = False
                 device["requested_at"] = time.time()
             return token, False
+
+    def phone_request_approved(
+        self, token: str | None, client_ip: str, user_agent: str
+    ) -> bool:
+        """Authorize a phone request, recognizing remembered phones on any route.
+
+        After the laptop restarts, a phone tab that stayed open calls the API
+        without loading the landing page first; a remembered token must work
+        there too instead of failing until the page is reloaded.
+        """
+        with self.lock:
+            if not token or not DEVICE_TOKEN_PATTERN.fullmatch(token):
+                return False
+            device = self.phone_devices.get(token)
+            if device is None:
+                if self._device_fingerprint(token) not in self.trusted_devices:
+                    return False
+                device = self._register_phone_device(token, client_ip, user_agent)
+            return bool(device["approved"])
 
     def phone_approval_status(self, token: str | None) -> dict[str, bool]:
         with self.lock:
@@ -521,36 +641,11 @@ class ShareState:
             and isinstance(record, dict)
         }
 
-    def _save_trusted_devices(self) -> None:
-        path = self.trusted_devices_path
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name == "posix":
-            os.chmod(path.parent, 0o700)
-        payload = json.dumps(
-            {"version": 1, "devices": self.trusted_devices},
-            ensure_ascii=False,
-            indent=2,
+    def _save_trusted_devices(self, devices: dict[str, dict[str, str]]) -> None:
+        write_private_file(
+            self.trusted_devices_path,
+            json.dumps({"version": 1, "devices": devices}, ensure_ascii=False, indent=2),
         )
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                delete=False,
-            ) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(payload)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            if os.name == "posix":
-                os.chmod(temporary_path, 0o600)
-            temporary_path.replace(path)
-        except OSError:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-            raise
 
     def trusted_phone_devices(self) -> list[dict[str, str]]:
         with self.lock:
@@ -569,35 +664,27 @@ class ShareState:
             if device is None or device["approved"] or device["denied"]:
                 return False
             if approved and remember:
-                fingerprint = self._device_fingerprint(token)
-                previous = self.trusted_devices.get(fingerprint)
-                self.trusted_devices[fingerprint] = {
+                # Start from the file, not this session's copy, so phones another
+                # QuickShare process remembered since startup are not dropped.
+                devices = self._load_trusted_devices()
+                devices[self._device_fingerprint(token)] = {
                     "name": self._phone_device_name(str(device["user_agent"])),
                     "approved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 }
-                try:
-                    self._save_trusted_devices()
-                except OSError:
-                    if previous is None:
-                        self.trusted_devices.pop(fingerprint, None)
-                    else:
-                        self.trusted_devices[fingerprint] = previous
-                    raise
+                self._save_trusted_devices(devices)
+                self.trusted_devices = devices
             device["approved"] = approved
             device["denied"] = not approved
             return True
 
     def forget_phone_device(self, fingerprint: str) -> bool:
         with self.lock:
-            if fingerprint not in self.trusted_devices:
+            devices = self._load_trusted_devices()
+            if devices.pop(fingerprint, None) is None:
+                self.trusted_devices = devices
                 return False
-            previous = self.trusted_devices[fingerprint]
-            del self.trusted_devices[fingerprint]
-            try:
-                self._save_trusted_devices()
-            except OSError:
-                self.trusted_devices[fingerprint] = previous
-                raise
+            self._save_trusted_devices(devices)
+            self.trusted_devices = devices
             for token, device in self.phone_devices.items():
                 if self._device_fingerprint(token) == fingerprint:
                     device["approved"] = False
@@ -783,9 +870,8 @@ class ShareState:
             item = next((candidate for candidate in self.items if candidate.id == item_id), None)
             if item is None or not item.path.is_file():
                 raise FileNotFoundError("Item no longer available.")
-            inbox = Path.home() / "QuickShare-Inbox"
-            inbox.mkdir(parents=True, exist_ok=True)
-            destination = unique_path(inbox, item.name)
+            self.inbox_root.mkdir(parents=True, exist_ok=True)
+            destination = unique_path(self.inbox_root, item.name)
             shutil.copy2(item.path, destination)
             return destination
 
@@ -929,6 +1015,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         print(f"[{self.log_date_time_string()}] {self.client_address[0]} {msg}")
 
+    def log_event(self, message: str) -> None:
+        print(f"[{self.log_date_time_string()}] {self.client_address[0]} {message}")
+
     def is_laptop(self) -> bool:
         return self.client_address[0] == self.server.state.bind_ip or self.client_address[0] in (
             "127.0.0.1",
@@ -979,29 +1068,28 @@ class Handler(BaseHTTPRequestHandler):
         state = self.server.state
         if not state.pin:
             return True
-        try:
-            cookies = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return False
-        cookie = cookies.get("quickshare_pin")
-        return bool(
-            cookie
-            and hmac.compare_digest(
-                cookie.value.encode("utf-8"), state.pin_cookie.encode("utf-8")
-            )
+        expected = state.pin_cookie.encode("utf-8")
+        return any(
+            hmac.compare_digest(value.encode("utf-8"), expected)
+            for value in request_cookie_values(self.headers, PIN_COOKIE)
         )
 
     def phone_device_token(self) -> str | None:
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        morsel = cookie.get("quickshare_device")
-        return morsel.value if morsel else None
+        return next(
+            (
+                value
+                for value in request_cookie_values(self.headers, DEVICE_COOKIE)
+                if DEVICE_TOKEN_PATTERN.fullmatch(value)
+            ),
+            None,
+        )
 
     def phone_is_approved(self) -> bool:
-        status = self.server.state.phone_approval_status(self.phone_device_token())
-        return status["approved"]
+        return self.server.state.phone_request_approved(
+            self.phone_device_token(),
+            self.client_address[0],
+            self.headers.get("User-Agent", ""),
+        )
 
     def send_text(
         self,
@@ -1112,10 +1200,9 @@ class Handler(BaseHTTPRequestHandler):
             if suffix in ("", "/"):
                 return self.handle_phone_landing()
             if suffix == "/approval-status":
-                status = self.server.state.phone_approval_status(
-                    self.phone_device_token()
-                )
-                return self.send_json({"ok": True, **status})
+                token = self.phone_device_token()
+                status = self.server.state.phone_approval_status(token)
+                return self.send_json({"ok": True, **status, "has_cookie": token is not None})
             if not self.phone_is_approved():
                 return self.deny(
                     HTTPStatus.FORBIDDEN,
@@ -1152,6 +1239,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self._normalize_alias_path(path)
 
         if self.is_admin(path):
+            # Laptop routes trust the client address alone, so any web page open in
+            # the laptop's browser could submit a form to them. Browsers only add
+            # this header for same-origin scripts (cross-site needs a CORS
+            # preflight this server never grants), and the laptop page always sends it.
+            if self.headers.get("X-Requested-With") != "XMLHttpRequest":
+                return self.deny(HTTPStatus.FORBIDDEN, "Laptop actions must come from the QuickShare page.")
             return self.handle_admin_post(path[len(self.admin_path()) :])
 
         if self.is_phone(path):
@@ -1278,8 +1371,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def phone_device_cookie(self, token: str) -> str:
         secure = "; Secure" if self.server.state.scheme == "https" else ""
+        # Lax rather than Strict: the cookie must also arrive when the phone opens
+        # QuickShare from a link in another site or app, otherwise a remembered
+        # phone looks new. Cross-site POSTs still never carry it.
         return (
-            f"quickshare_device={token}; HttpOnly; SameSite=Strict; "
+            f"{DEVICE_COOKIE}={token}; HttpOnly; SameSite=Lax; "
             f"Path=/{secure}; Max-Age=315360000"
         )
 
@@ -1293,21 +1389,34 @@ class Handler(BaseHTTPRequestHandler):
         status = state.phone_approval_status(token)
         if status["approved"]:
             state.mark_phone_seen()
-            return self.send_html(self.render_app_page(role="phone"))
-        state.mark_phone_request()
-        body = self.render_device_wait_page(status["denied"])
+            body = self.render_app_page(role="phone")
+        else:
+            state.mark_phone_request()
+            body = self.render_device_wait_page(status["denied"])
+            if not status["denied"]:
+                reason = (
+                    "it sent no QuickShare cookie (first visit, a different browser "
+                    "or private tab, or cleared site data)"
+                    if is_new
+                    else "this browser has not been remembered on this laptop"
+                )
+                self.log_event(f"Phone is waiting for approval on the Devices page: {reason}.")
+        encoded = body.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body.encode("utf-8"))))
+        self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if is_new:
-            self.send_header("Set-Cookie", self.phone_device_cookie(token))
+        # Re-issue the same token on every visit: browsers cap cookie lifetimes
+        # (400 days in Chrome), and phones holding a cookie from an older
+        # version pick up its current attributes.
+        self.send_header("Set-Cookie", self.phone_device_cookie(token))
         self.end_headers()
-        self.wfile.write(body.encode("utf-8"))
+        self.wfile.write(encoded)
 
     def render_device_wait_page(self, denied: bool) -> str:
         phone_path = json.dumps(self.phone_path())
+        rendered_denied = json.dumps(denied)
         denied_message = (
             '<p id="approvalMessage">This connection was not approved.</p>'
             '<button id="requestAgain" type="button" onclick="requestAgain()">Request approval again</button>'
@@ -1324,8 +1433,24 @@ h1{{margin:0 0 8px;font-size:1.25rem}}p{{margin:0;color:#64748b}}button{{margin-
 </style></head><body><main><div class="mark">✓</div><h1>Waiting for laptop approval</h1>{denied_message}</main>
 <script>
 const base={phone_path};
-async function checkApproval(){{try{{const response=await fetch(base+"/approval-status",{{cache:"no-store"}});const status=await response.json();if(status.approved)location.reload();if(status.denied)document.getElementById("approvalMessage").textContent="This connection was not approved.";}}catch(error){{console.error("Approval check failed",error);}}}}
-async function requestAgain(){{const response=await fetch(base+"/request-approval",{{method:"POST",headers:{{"X-Requested-With":"XMLHttpRequest"}}}});if(!response.ok){{document.getElementById("approvalMessage").textContent="Could not request approval. Reload the page to try again.";return;}}location.reload();}}
+const renderedDenied={rendered_denied};
+function showMessage(text){{document.getElementById("approvalMessage").textContent=text;}}
+async function checkApproval(){{
+  try{{
+    const response=await fetch(base+"/approval-status",{{cache:"no-store"}});
+    // The laptop restarted with a session PIN: reload to show the PIN screen.
+    if(response.status===401){{location.reload();return;}}
+    if(!response.ok)return;
+    const status=await response.json();
+    if(status.approved||(status.denied&&!renderedDenied)){{location.reload();return;}}
+    if(status.known)return;
+    // The laptop restarted and no longer knows this tab: load the page again so it
+    // asks for approval (a remembered phone goes straight in).
+    if(status.has_cookie){{location.reload();return;}}
+    showMessage("This browser is not keeping QuickShare's cookie, so the laptop cannot recognize it. Allow cookies for this site, then reload this page.");
+  }}catch(error){{console.error("Approval check failed",error);}}
+}}
+async function requestAgain(){{const response=await fetch(base+"/request-approval",{{method:"POST",headers:{{"X-Requested-With":"XMLHttpRequest"}}}});if(!response.ok){{showMessage("Could not request approval. Reload the page to try again.");return;}}location.reload();}}
 setInterval(checkApproval,1500);
 </script></body></html>"""
 
@@ -1664,6 +1789,9 @@ setInterval(checkApproval,1500);
         if suffix == "/open-url":
             return self.handle_open_url()
 
+        if suffix == "/activate":
+            return self.handle_activation()
+
         if suffix in ("/receive", "/open-send", "/start"):
             mode = "receive" if suffix == "/receive" else "send"
             state.start_phone_session(mode)
@@ -1740,7 +1868,7 @@ setInterval(checkApproval,1500);
             remember = action == "remember-device"
             try:
                 updated = state.set_phone_approval(device_id, approved, remember=remember)
-            except OSError as error:
+            except (OSError, RuntimeError) as error:
                 return self.send_json(
                     {"ok": False, "error": f"Could not save this trusted device: {error}"},
                     status=HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1756,7 +1884,7 @@ setInterval(checkApproval,1500);
             fingerprint = suffix.rsplit("/", 1)[1]
             try:
                 forgotten = state.forget_phone_device(fingerprint)
-            except OSError as error:
+            except (OSError, RuntimeError) as error:
                 return self.send_json(
                     {"ok": False, "error": f"Could not forget this device: {error}"},
                     status=HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1794,6 +1922,44 @@ setInterval(checkApproval,1500);
 
         return self.deny()
 
+    def handle_activation(self) -> None:
+        """Serve a second launch: show the laptop page and add its PATH arguments."""
+        state = self.server.state
+        payload = self.read_json_body(limit=256 * 1024)
+        if payload is None:
+            return
+        token = payload.get("token")
+        if not (
+            state.control_token
+            and isinstance(token, str)
+            and hmac.compare_digest(token.encode("utf-8"), state.control_token.encode("utf-8"))
+        ):
+            return self.deny(HTTPStatus.FORBIDDEN, "This launch request is not for the running session.")
+        paths = payload.get("paths", [])
+        if not isinstance(paths, list) or not all(
+            isinstance(raw, str) and Path(raw).is_absolute() for raw in paths
+        ):
+            return self.deny(HTTPStatus.BAD_REQUEST, "Expected a list of absolute file or folder paths.")
+        added = 0
+        try:
+            for raw in paths:
+                added += len(state.add_local_path(Path(raw)))
+        except (OSError, ValueError) as error:
+            return self.send_json(
+                {"ok": False, "error": str(error), "added": added},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+        laptop_url = self.laptop_url()
+        browser = "not-requested"
+        if payload.get("open_browser", True):
+            browser = "recently-opened"
+            if state.claim_browser_open():
+                try:
+                    browser = "opened" if webbrowser.open(laptop_url) else "failed"
+                except (OSError, webbrowser.Error):
+                    browser = "failed"
+        self.send_json({"ok": True, "added": added, "browser": browser, "laptop_url": laptop_url})
+
     def handle_pin_unlock(self) -> None:
         state = self.server.state
         client = self.client_address[0]
@@ -1822,7 +1988,7 @@ setInterval(checkApproval,1500);
         self.send_response(HTTPStatus.OK if self.wants_json() else HTTPStatus.SEE_OTHER)
         self.send_header(
             "Set-Cookie",
-            f"quickshare_pin={state.pin_cookie}; HttpOnly; SameSite=Strict; Path={self.phone_path()}; Max-Age=86400",
+            f"{PIN_COOKIE}={state.pin_cookie}; HttpOnly; SameSite=Lax; Path={self.phone_path()}; Max-Age=86400",
         )
         self.send_header("Cache-Control", "no-store")
         if self.wants_json():
@@ -2302,6 +2468,230 @@ setInterval(checkApproval,1500);
             .replace("__MANIFEST_URL__", html.escape(manifest_url, quote=True))
         )
 
+
+class InstanceLock:
+    """Per-user lock that keeps QuickShare to one session at a time.
+
+    The session holding the lock publishes how to reach it in a private file, so
+    a second launch (such as a double-pressed keyboard shortcut) hands over to
+    it instead of starting another server on a random port.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.lock_path = directory / "instance.lock"
+        self.info_path = directory / "instance.json"
+        self._handle: BinaryIO | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+    def acquire(self) -> bool:
+        """Take the lock without waiting; False means another session holds it."""
+        if self._handle is not None:
+            return True
+        self.lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = open(self.lock_path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            handle.close()
+            if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+        self._handle = handle
+        # Details left by a session that crashed no longer describe a running server.
+        with suppress(OSError):
+            self.info_path.unlink(missing_ok=True)
+        return True
+
+    def publish(self, info: dict) -> None:
+        write_private_file(self.info_path, json.dumps(info))
+
+    def read_info(self) -> dict | None:
+        try:
+            info = json.loads(self.info_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # not written yet, being replaced, or removed
+            return None
+        if not (
+            isinstance(info, dict)
+            and isinstance(info.get("control_url"), str)
+            and isinstance(info.get("control_token"), str)
+        ):
+            return None
+        return info
+
+    def withdraw(self) -> None:
+        """Stop advertising this session, so new launches wait for the lock instead."""
+        if self._handle is not None:
+            with suppress(OSError):
+                self.info_path.unlink(missing_ok=True)
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        with suppress(OSError):
+            self.info_path.unlink(missing_ok=True)
+        with suppress(OSError):  # closing the file releases the lock in any case
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+class LaunchHandoffError(Exception):
+    """The running session refused a launch request, for example a missing file."""
+
+
+def send_to_running_instance(info: dict, payload: dict, *, timeout: float) -> dict:
+    """POST a launch request to the running session's control URL on this computer."""
+    control_url = str(info["control_url"])
+    # An http_proxy setting must not capture a request to this computer.
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    if control_url.startswith("https://"):
+        # The certificate names the laptop's LAN hostname rather than the loopback
+        # address used here, and this request never leaves the computer.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    request = urllib.request.Request(
+        control_url,
+        data=json.dumps({**payload, "token": info["control_token"]}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
+            reply = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code == HTTPStatus.FORBIDDEN:
+                raise  # stale session details; the caller retries
+            try:
+                message = json.loads(error.read()).get("error")
+            except (ValueError, AttributeError):
+                message = None
+        raise LaunchHandoffError(message or f"HTTP {error.code} {error.reason}") from error
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        raise LaunchHandoffError("the running session sent an unexpected reply")
+    return reply
+
+
+def hand_off_to_running_instance(
+    instance: InstanceLock, args: argparse.Namespace, *, wait_seconds: float = 15.0
+) -> int | None:
+    """Show the session that is already running instead of starting a second one.
+
+    PATH arguments are added to that session. Returns an exit status, or None
+    when the other session ended meanwhile and this process now holds the lock.
+    """
+    payload = {
+        "paths": [str(Path(path).expanduser().resolve()) for path in args.paths],
+        "open_browser": not args.no_browser,
+    }
+    deadline = time.monotonic() + wait_seconds
+    problem = "it did not finish starting"
+    while True:
+        info = instance.read_info()
+        if info is not None:
+            try:
+                reply = send_to_running_instance(
+                    info, payload, timeout=600.0 if payload["paths"] else 5.0
+                )
+            except LaunchHandoffError as error:
+                print(f"QuickShare is already running, but it could not add that: {error}", file=sys.stderr)
+                return 1
+            except (OSError, ValueError) as error:
+                reason = getattr(error, "reason", error)
+                if payload["paths"] and not isinstance(reason, ConnectionRefusedError):
+                    # The files may have been added already; retrying could add them twice.
+                    print(
+                        f"QuickShare is already running, but sending the files to it failed: {reason}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                problem = f"it did not respond ({reason})"
+            else:
+                print(f"QuickShare is already running: {reply.get('laptop_url') or info.get('laptop_url', '')}")
+                browser = reply.get("browser")
+                if browser == "opened":
+                    print("Opened its laptop page in your browser.")
+                elif browser == "recently-opened":
+                    print("Its laptop page was opened moments ago, so no extra tab was opened.")
+                elif browser == "failed":
+                    print("Could not open a browser; open the URL above to use the session.")
+                added = int(reply.get("added") or 0)
+                if added:
+                    print(f"Added {added} item{'' if added == 1 else 's'} to the running session.")
+                return 0
+        if instance.acquire():
+            return None
+        if time.monotonic() >= deadline:
+            print(
+                f"QuickShare is already running, but {problem}. "
+                "Stop the other session (Ctrl+C in its window), then try again.",
+                file=sys.stderr,
+            )
+            return 1
+        time.sleep(0.25)
+
+
+def install_stop_signal_handlers() -> None:
+    """Stop cleanly on SIGTERM or SIGHUP, as on Ctrl+C.
+
+    Closing the terminal window sends SIGHUP, whose default action ends the
+    process at once and used to leave the session's shared files in the temp
+    folder and its mDNS record published.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return
+    stop_signals = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+    def stop(signum, frame) -> None:
+        for number in stop_signals:  # ignore repeats while cleaning up
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for number in stop_signals:
+        signal.signal(number, stop)
+
+
+def create_server(listen_host: str, port: int, state: ShareState) -> QuickShareServer:
+    """Bind the requested port, or a free one if another program holds it."""
+    try:
+        return QuickShareServer((listen_host, port), state)
+    except OSError as error:
+        if port == 0 or error.errno != errno.EADDRINUSE:
+            raise
+    server = QuickShareServer((listen_host, 0), state)
+    print(
+        f"Warning: port {port} is used by another program, so this session uses port "
+        f"{server.server_port}. Phone bookmarks for port {port} will not reach it.",
+        file=sys.stderr,
+    )
+    return server
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Start the temporary two-way QuickShare web app."
@@ -2353,6 +2743,9 @@ def main() -> int:
         nargs="*",
         help="Optional files or folders to pre-share (also accepts: send PATH...)",
     )
+    # Launcher helper: show the running session, or exit with EXIT_NOT_RUNNING
+    # instead of starting one.
+    parser.add_argument("--show-running", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.paths and args.paths[0] == "send":
         args.paths = args.paths[1:]
@@ -2366,6 +2759,34 @@ def main() -> int:
         parser.error("--tls-cert and --tls-key must be provided together")
     if args.minutes < 0 or args.max_upload_mib < 1 or not 0 <= args.port <= 65535:
         parser.error("Invalid limit or port")
+
+    instance: InstanceLock | None = InstanceLock(default_app_data_dir())
+    try:
+        instance.acquire()
+    except OSError as error:
+        print(
+            f"Warning: could not check whether QuickShare is already running ({error}).",
+            file=sys.stderr,
+        )
+        instance = None
+    if instance is not None and not instance.held:
+        status = hand_off_to_running_instance(instance, args)
+        if status is not None:
+            return status
+    try:
+        if args.show_running:
+            return EXIT_NOT_RUNNING
+        return run_session(parser, args, instance)
+    finally:
+        if instance is not None:
+            instance.release()
+
+
+def run_session(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    instance: InstanceLock | None,
+) -> int:
     addresses = private_ipv4_addresses()
     bind_ip = args.bind or (addresses[0] if addresses else None)
     if not bind_ip:
@@ -2388,21 +2809,17 @@ def main() -> int:
             for path_arg in args.paths:
                 state.add_local_path(Path(path_arg).expanduser().resolve())
         except (OSError, ValueError) as error:
-            mdns.stop()
             parser.error(str(error))
         listen_host = args.bind if args.bind else "0.0.0.0"
         try:
-            server = QuickShareServer((listen_host, args.port), state)
-        except OSError:
-            server = QuickShareServer((listen_host, 0), state)
+            server = create_server(listen_host, args.port, state)
+        except OSError as error:
+            parser.error(f"Could not listen on {listen_host} port {args.port}: {error}")
         if args.tls_cert:
-            import ssl
-
             tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             try:
                 tls_context.load_cert_chain(args.tls_cert, args.tls_key)
             except (OSError, ssl.SSLError) as error:
-                mdns.stop()
                 server.server_close()
                 parser.error(f"Could not load TLS certificate/key: {error}")
             server.socket = tls_context.wrap_socket(server.socket, server_side=True)
@@ -2414,12 +2831,29 @@ def main() -> int:
         laptop_mdns_url = f"{state.scheme}://{state.mdns_host}:{server.server_port}{admin_route}"
         phone_url = f"{state.scheme}://{state.mdns_host}:{server.server_port}{phone_route}"
         phone_ip_url = f"{state.scheme}://{bind_ip}:{server.server_port}{phone_route}"
+        if instance is not None:
+            state.control_token = secrets.token_urlsafe(32)
+            control_host = "127.0.0.1" if listen_host == "0.0.0.0" else listen_host
+            try:
+                instance.publish(
+                    {
+                        "pid": os.getpid(),
+                        "laptop_url": laptop_url,
+                        "control_url": f"{state.scheme}://{control_host}:{server.server_port}{admin_route}/activate",
+                        "control_token": state.control_token,
+                    }
+                )
+            except OSError as error:
+                print(
+                    f"Warning: another launch cannot hand over to this session ({error}).",
+                    file=sys.stderr,
+                )
         startup_message = (
             "QuickShare is running (two-way session, no background service)."
             f"\n  Laptop URL (Wi-Fi independent): {laptop_url}  (or {laptop_mdns_url})"
             f"\n  Phone URL  (Wi-Fi independent): {phone_url}"
             f"\n  Phone Fallback IP URL:          {phone_ip_url}"
-            f"\n  Inbox directory:                 {Path.home() / 'QuickShare-Inbox'}"
+            f"\n  Inbox directory:                 {state.inbox_root}"
         )
         if mdns.warning:
             startup_message += f"\n  Name discovery warning:         {mdns.warning}"
@@ -2435,17 +2869,20 @@ def main() -> int:
             timer.daemon = True
             timer.start()
         try:
-            if not args.no_browser:
+            install_stop_signal_handlers()
+            if not args.no_browser and state.claim_browser_open():
                 webbrowser.open(laptop_url)
             server.serve_forever(poll_interval=0.5)
         except KeyboardInterrupt:
-            print("\nStopping QuickShare…")
+            print_safely("\nStopping QuickShare…")
         finally:
-            mdns.stop()
+            if instance is not None:
+                instance.withdraw()
             server.server_close()
+            mdns.stop()
             if timer:
                 timer.cancel()
-    print("QuickShare stopped.")
+    print_safely("QuickShare stopped.")
     return 0
 
 

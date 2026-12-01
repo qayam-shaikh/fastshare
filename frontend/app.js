@@ -1337,13 +1337,32 @@ async function confirmStopSession() {
   `;
 }
 
+let phoneAccessReloadRequested = false;
+
+function reloadForPhoneAccess() {
+  // The laptop restarted without remembering this phone, forgot it, or now asks
+  // for the session PIN. Reload so the phone shows that screen instead of a hub
+  // where every action fails. The timestamp guard prevents a reload loop.
+  if (phoneAccessReloadRequested) return;
+  try {
+    const lastReload = Number(sessionStorage.getItem("qs_access_reload")) || 0;
+    if (Date.now() - lastReload < 15000) return;
+    sessionStorage.setItem("qs_access_reload", String(Date.now()));
+  } catch (_) {}
+  phoneAccessReloadRequested = true;
+  window.location.reload();
+}
+
 async function pollState() {
   try {
     const res = await fetch(STATE.basePath + "/api/state", {
       headers: { "Accept": "application/json", "X-Requested-With": "XMLHttpRequest" },
       cache: "no-store"
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (STATE.role === "phone" && (res.status === 401 || res.status === 403)) reloadForPhoneAccess();
+      return;
+    }
     const data = await res.json();
     if (!data.ok) return;
     const wasConnected = STATE.phoneConnected;

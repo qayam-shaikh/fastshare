@@ -105,17 +105,21 @@ To install or refresh dependencies manually, run:
 
 After the first setup, you can start a session from a keyboard shortcut on the laptop and open the phone page from an Android home-screen icon. The laptop shortcut starts QuickShare and opens its laptop page in your browser; leave the terminal or command window open while you use it.
 
+Only one QuickShare session runs at a time. Launching it again, for example by pressing the shortcut twice, shows the session that is already running instead of starting a second copy on another port.
+
 ### Ubuntu laptop shortcut
 
 1. Open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts** (the wording can vary slightly by Ubuntu version), then choose **Add Shortcut**.
 2. Name it **QuickShare**. Set the command to the following, replacing `/path/to/fastshare` with the full path to your cloned project:
 
    ```bash
-   gnome-terminal --working-directory="/path/to/fastshare" -- bash -lc './quickshare; exec bash'
+   /path/to/fastshare/quickshare --terminal
    ```
 
+   `--terminal` starts QuickShare in a new terminal window, or shows the running session without opening another window. If QuickShare cannot start, its window stays open so you can read the error.
+
 3. Save the shortcut, click its key binding, and press **Ctrl+Alt+Q**. If Ubuntu reports that the key combination is already in use, choose another one.
-4. Press **Ctrl+Alt+Q** to start a session. QuickShare prints a QR code and phone URL in the terminal and opens the laptop page in your browser.
+4. Press **Ctrl+Alt+Q** to start a session. QuickShare prints a QR code and phone URL in the terminal and opens the laptop page in your browser. Pressing the shortcut again while QuickShare runs reopens the laptop page; presses within 15 seconds of the page opening are ignored. To stop sharing, close the terminal window or press **Ctrl+C** in it.
 
 ### Windows laptop shortcut
 
@@ -123,12 +127,12 @@ After the first setup, you can start a session from a keyboard shortcut on the l
 2. Right-click the new shortcut, choose **Properties**, and set **Target** to:
 
    ```text
-   C:\Windows\System32\cmd.exe /k ""C:\path\to\fastshare\quickshare.bat""
+   C:\Windows\System32\cmd.exe /c ""C:\path\to\fastshare\quickshare.bat""
    ```
 
-   Replace the example path with the full path to your project folder. Set **Start in** to that folder as well.
+   Replace the example path with the full path to your project folder. Set **Start in** to that folder as well. If QuickShare stops with an error, the window waits for a key press so you can read it.
 3. Optionally set a key in **Shortcut key** (for example, **Ctrl+Alt+Q**) and choose **Apply**. Windows may reserve the combination or require the shortcut to remain on the Desktop or in the Start menu.
-4. Open the shortcut to start QuickShare. The command window shows the QR code and phone URL, and QuickShare opens the laptop page in your browser. Keep the window open until you stop sharing.
+4. Open the shortcut to start QuickShare. The command window shows the QR code and phone URL, and QuickShare opens the laptop page in your browser. Keep the window open until you stop sharing. Opening the shortcut again while QuickShare runs shows the running session, and the extra window closes by itself.
 
 ### Android home-screen shortcut
 
@@ -146,9 +150,9 @@ The app must be running on the laptop for the phone shortcut to work. Use the **
 4. On the laptop, open **Devices** and choose **Allow once** or **Remember** for the new phone. The phone loads the sharing interface after approval.
 5. Choose **Remember** to let that phone browser reconnect in later sessions. Remove access later from **Devices → Remembered devices → Forget device**.
 
-QuickShare may publish a `quickshare.local` alias for compatibility, but the canonical phone URL always uses the laptop’s system `.local` hostname, which is stable across session restarts. Ubuntu uses Avahi when available and otherwise uses the included cross-platform mDNS library to advertise the laptop hostname. Some routers block mDNS; the IP fallback can open the app, but requests redirect to the canonical hostname, which must resolve on the phone for remembered approval to work consistently. Remembered authorization uses a random, long-lived browser cookie (stored on the laptop as a hash); IP address and user-agent are not used to identify or trust a device. Choose **Remember**, use the same phone browser and canonical hostname, and keep its site data to avoid repeated approvals.
+QuickShare may publish a `quickshare.local` alias for compatibility, but the canonical phone URL always uses the laptop’s system `.local` hostname, which is stable across session restarts. Ubuntu uses Avahi when available and otherwise uses the included cross-platform mDNS library to advertise the laptop hostname. Some routers block mDNS; the IP fallback can open the app, but requests redirect to the canonical hostname, which must resolve on the phone for remembered approval to work consistently. Remembered authorization uses a random, long-lived browser cookie (stored on the laptop as a hash); IP address and user-agent are not used to identify or trust a device. Choose **Remember**, use the same phone browser and canonical hostname, and keep its site data to avoid repeated approvals. A remembered phone reconnects after the laptop restarts QuickShare, whether you open a bookmark in a new tab or the old tab was left open.
 
-Remembered-device data is stored in the laptop’s user profile: `~/.config/quickshare/trusted_devices.json` on Ubuntu or `%APPDATA%\QuickShare\trusted_devices.json` on Windows. The file stores token hashes, not the phone’s browser token.
+Remembered-device data is stored in the laptop’s user profile: `~/.config/quickshare/trusted_devices.json` on Ubuntu or `%APPDATA%\QuickShare\trusted_devices.json` on Windows. The file stores token hashes, not the phone’s browser token. The same folder holds the small lock files that keep QuickShare to one session at a time.
 
 ## How to use the app
 
@@ -219,14 +223,14 @@ Pass options to `./quickshare` on Ubuntu or `quickshare.bat` on Windows:
 | `--save-inbox` | `--save-inbox` | Save a copy of each incoming phone upload to `~/QuickShare-Inbox` (or `--inbox PATH`). |
 | `--max-upload-mib N` | `--max-upload-mib 1000` | Set the maximum upload request size in MiB. |
 | `--no-browser` | `--no-browser` | Do not automatically open the laptop page. |
-| `PATH...` | `./quickshare send ~/Pictures/photo.png` | Add files or folders to the session as it starts. |
+| `PATH...` | `./quickshare send ~/Pictures/photo.png` | Add files or folders to the session as it starts, or to the session that is already running. |
 
-Use `./quickshare --help` on Ubuntu or `.\quickshare.bat --help` on Windows for the full list.
+Use `./quickshare --help` on Ubuntu or `.\quickshare.bat --help` on Windows for the full list. If a session is already running, a new launch shows that session instead of starting another one, so options such as `--port` or `--pin` apply the next time you start QuickShare after stopping it.
 
 ## Privacy and network safety
 
 - QuickShare keeps transfer data in a temporary local session and removes it when the session ends. Files are not uploaded to a cloud service.
-- The default session expires after 60 minutes. Stop sooner with **Stop Session** on the laptop or `Ctrl+C` in the terminal.
+- The default session expires after 60 minutes. Stop sooner with **Stop Session** on the laptop, `Ctrl+C` in the terminal, or by closing the terminal window; each of these removes the session's temporary files.
 - A new phone needs laptop approval. **Allow once** lasts only for the current session; **Remember** stores a browser-token hash in the laptop user profile. The phone stores its authorization token in an HttpOnly browser cookie.
 - Default HTTP traffic is not encrypted. Use QuickShare only on a trusted private network; use HTTPS with a trusted certificate on networks you do not trust.
 - The app is designed for a laptop and phone on the same local network, not for exposing the port to the public internet.
@@ -246,7 +250,11 @@ Use the printed IP URL instead. QuickShare tries Avahi or its cross-platform mDN
 
 **The phone says it is waiting for approval**
 
-Open **Devices** on the laptop and approve the pending phone. A phone using a different browser profile, cleared cookies, or a different saved hostname may need approval again.
+Open **Devices** on the laptop and approve the pending phone; choose **Remember** so it is not asked again. QuickShare recognizes a phone by a cookie in that phone browser, so a different browser, a private tab, cleared site data, or a different saved hostname needs approval again. Some QR-scanner and chat apps open links in their own built-in browser; open the link in the same browser each time. The laptop terminal prints why a phone is waiting (for example, that it sent no QuickShare cookie), and the phone page says so if its browser is blocking cookies.
+
+**The keyboard shortcut does nothing, or opens a second copy**
+
+Use the `--terminal` shortcut command from [Ubuntu laptop shortcut](#ubuntu-laptop-shortcut). With it, a startup error stays visible in the terminal window, and pressing the shortcut again shows the running session instead of starting another one. Run `./quickshare` from a terminal in the project folder to see any error directly.
 
 **A phone control is unavailable**
 
@@ -258,7 +266,7 @@ Desktop screen capture needs an active desktop session and supported screenshot 
 
 **Port 8765 is already in use**
 
-Start with `--port 0`; QuickShare will select and print an available port.
+If another program uses port 8765, QuickShare picks a free port for that session and prints a warning; the QR code and printed URLs use the new port, but phone bookmarks for port 8765 do not reach it. Stop the other program to keep using your bookmarks, or start with `--port N` to choose a port yourself.
 
 ## Project layout
 
